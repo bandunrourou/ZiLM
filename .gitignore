@@ -1,0 +1,10 @@
+# 编译产物（可由源码重新编译得到）
+*.exe
+*.cjo
+
+# 测试过程产生的备份
+*.testbak
+
+# Python 缓存
+__pycache__/
+*.pyc

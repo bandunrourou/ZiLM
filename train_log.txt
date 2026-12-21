@@ -1,0 +1,23 @@
+语料: 216035 字节 | 词表: 58 | tokens: 216035
+模型参数量: 32448 | 架构: 单层 Transformer D=48 T=24 单头
+开始训练: 1200 步, batch=8, lr=0.003000
+step 1/1200  loss 4.108760  lr 0.000060
+step 100/1200  loss 2.985833  lr 0.002988
+step 200/1200  loss 2.229410  lr 0.002890
+step 300/1200  loss 1.852923  lr 0.002700
+step 400/1200  loss 1.512922  lr 0.002432
+step 500/1200  loss 1.228690  lr 0.002106
+--- 样例 @ 500 ---
+nne lly and da said, "You cas aw loked on a shofterec hoz ittly leer. wholke king, asa da fould a big byoked a gin walk 
+step 600/1200  loss 1.034510  lr 0.001746
+step 700/1200  loss 0.901006  lr 0.001379
+step 800/1200  loss 0.776530  lr 0.001032
+step 900/1200  loss 0.717759  lr 0.000731
+step 1000/1200  loss 0.680762  lr 0.000498
+--- 样例 @ 1000 ---
+nn ne day!" The sun went outside to every help. Olay was very ate the sea. So Lucan put out. his friend and said, "You c
+step 1100/1200  loss 0.637705  lr 0.000351
+step 1200/1200  loss 0.624409  lr 0.000300
+参数已保存: params.txt
+=== 最终生成样例 ===
+n nellie was very happy duck named Finn home, His more help. And they learned to see a would put it it on the shelf sea. All the garden. It looked very special. Ben was so excited! One day, All for he
