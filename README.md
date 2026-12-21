@@ -34,7 +34,6 @@ mini-llm-cj/
 ├── data.txt         # 训练语料（TinyStories 风格）
 ├── params.txt       # 训练好的模型参数（每行一个浮点数）
 ├── train_log.txt    # 训练日志
-├── test_e2e.py      # 端到端测试（训练→保存→加载→生成）
 └── mini_llm.exe     # 编译产物
 ```
 
