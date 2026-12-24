@@ -1,0 +1,36 @@
+已加载 BPE 规则: bpe_merges.txt | 词表: 512
+语料: 216035 字节 -> 63044 BPE tokens | 压缩率 3.426734x
+模型参数量: 50368 | 架构: 单层 Transformer D=48 T=24 RoPE + SwiGLU + 权重绑定
+开始训练: 1200 步, batch=8, threads=8, lr=0.005000 | Float32 + Workspace 复用
+step 1/1200  loss 6.247416  lr 0.000100
+step 100/1200  loss 4.371126  lr 0.004980
+step 200/1200  loss 1.683651  lr 0.004816
+step 300/1200  loss 1.187912  lr 0.004499
+step 400/1200  loss 1.064972  lr 0.004053
+--- 样例 @ 400 ---
+lliie went outside to see a asked the teacher smiled and said, "You can play with it, Little doeg loved to explore the world. His friend smiled and said, "You can play with it, Lily!" His friend smiled and said, "You can show it to everyone, O
+step 500/1200  loss 0.876812  lr 0.003509
+step 600/1200  loss 0.876376  lr 0.002910
+step 700/1200  loss 0.851472  lr 0.002298
+step 800/1200  loss 0.791511  lr 0.001720
+--- 样例 @ 800 ---
+llie went home and had a big dinner. And they never forgot that day.
+<|endoftext|>
+One sunny morning, a fluffy cat named Ben who lived in the forest. Every morning, Leo would show it to everyoz
+step 900/1200  loss 0.717638  lr 0.001219
+step 1000/1200  loss 0.666616  lr 0.000831
+step 1100/1200  loss 0.666513  lr 0.000585
+step 1200/1200  loss 0.668703  lr 0.000500
+--- 样例 @ 1200 ---
+llie who lived at home. llie was very proud. And they lived happily ever after.
+<|endoftext|>
+There once lived a happy duck named Ruby who lived in the forest. While walking in the forest, R
+参数已保存: params.txt
+=== 最终生成样例 ===
+llie went outside to play. llie was very iteacher tiged her friend tightly. And they lived happily ever after.
+<|endoftext|>
+One sunny morning, a happy duck named Bella. fater.
+<|endoftext|>
+It was a beautiful day. A kind.
+<|endoftext|>
+There once lived a happy duck named Mia who lived in the park. While walking in the forest, 

@@ -1,8 +1,9 @@
-// model.cj —— 单层 decoder-only Transformer（RoPE + SwiGLU + 权重绑定）
+// model.cj —— 单层 decoder-only Transformer（RoPE + SwiGLU + 权重绑定，Float32）
 // 架构：TokenEmbedding -> [RMSNorm -> RoPE 因果自注意力 -> 残差
 //       -> RMSNorm -> SwiGLU FFN -> 残差] -> RMSNorm -> 输出投影(E^T) -> softmax
 // 输出投影与 TokenEmbedding 共享权重；位置编码由 RoPE 提供，无独立 P 矩阵。
 // 全部前向与反向传播手写，不依赖任何深度学习框架。
+// Workspace 预分配所有中间张量，训练期零临时分配，配合 spawn 数据并行。
 import std.math.*
 import std.random.*
 
@@ -17,39 +18,77 @@ func ropeFreq(i: Int64): Float64 {
     return pow(ROPE_THETA, -Float64(2 * i) / Float64(D))
 }
 
-// RoPE 前向：对每个位置 t、维度对 (2i, 2i+1) 施加二维旋转
-func ropeForward(x: Mat): Mat {
-    let out = Mat.zeros(x.rows, x.cols)
+// 预计算 RoPE 正余弦表（T × D/2），避免每个样本重复调用 pow/cos/sin
+func ropeCosTable(): Array<Float32> {
+    let half = D / 2
+    let tab = Array<Float32>(T * half, repeat: 0.0)
+    for (t in 0..T) {
+        for (i in 0..half) { tab[t * half + i] = Float32(cos(Float64(t) * ropeFreq(i))) }
+    }
+    return tab
+}
+
+func ropeSinTable(): Array<Float32> {
+    let half = D / 2
+    let tab = Array<Float32>(T * half, repeat: 0.0)
+    for (t in 0..T) {
+        for (i in 0..half) { tab[t * half + i] = Float32(sin(Float64(t) * ropeFreq(i))) }
+    }
+    return tab
+}
+
+let ROPE_COS = ropeCosTable()
+let ROPE_SIN = ropeSinTable()
+
+// RoPE 前向：对每个位置 t、维度对 (2i, 2i+1) 施加二维旋转，写入 out
+func ropeForwardInto(x: Mat, out: Mat): Unit {
     let half = x.cols / 2
-    for (t in 0..x.rows) {
-        for (i in 0..half) {
-            let angle = Float64(t) * ropeFreq(i)
-            let c = cos(angle)
-            let s = sin(angle)
+    var t = 0
+    while (t < x.rows) {
+        var i = 0
+        while (i < half) {
+            let idx = t * half + i
+            let c = ROPE_COS[idx]
+            let s = ROPE_SIN[idx]
             let x0 = x.get(t, 2 * i)
             let x1 = x.get(t, 2 * i + 1)
             out.set(t, 2 * i, x0 * c - x1 * s)
             out.set(t, 2 * i + 1, x0 * s + x1 * c)
+            i += 1
         }
+        t += 1
     }
+}
+
+func ropeForward(x: Mat): Mat {
+    let out = Mat.zeros(x.rows, x.cols)
+    ropeForwardInto(x, out)
     return out
 }
 
 // RoPE 反向：旋转矩阵正交，逆旋转即角度取负（R^T）
-func ropeBackward(dx: Mat): Mat {
-    let out = Mat.zeros(dx.rows, dx.cols)
+func ropeBackwardInto(dx: Mat, out: Mat): Unit {
     let half = dx.cols / 2
-    for (t in 0..dx.rows) {
-        for (i in 0..half) {
-            let angle = Float64(t) * ropeFreq(i)
-            let c = cos(angle)
-            let s = sin(angle)
+    var t = 0
+    while (t < dx.rows) {
+        var i = 0
+        while (i < half) {
+            let idx = t * half + i
+            let c = ROPE_COS[idx]
+            let s = ROPE_SIN[idx]
             let d0 = dx.get(t, 2 * i)
             let d1 = dx.get(t, 2 * i + 1)
             out.set(t, 2 * i, d0 * c + d1 * s)
             out.set(t, 2 * i + 1, -d0 * s + d1 * c)
+            i += 1
         }
+        t += 1
     }
+}
+
+func ropeBackward(dx: Mat): Mat {
+    let out = Mat.zeros(dx.rows, dx.cols)
+    ropeBackwardInto(dx, out)
     return out
 }
 
@@ -70,7 +109,7 @@ struct Params {
     var lnf: Mat   // (1, D)
 
     init(V: Int64, rng: Random) {
-        let s = 0.08
+        let s: Float32 = 0.08
         this.E = Mat.randn(V, D, rng, s)
         this.Wq = Mat.randn(D, D, rng, s)
         this.Wk = Mat.randn(D, D, rng, s)
@@ -81,9 +120,9 @@ struct Params {
         this.b3 = Mat.zeros(1, HIDDEN)
         this.W2 = Mat.randn(HIDDEN, D, rng, s)
         this.b2 = Mat.zeros(1, D)
-        this.ln1 = Mat(1, D, Array<Float64>(D, repeat: 1.0))
-        this.ln2 = Mat(1, D, Array<Float64>(D, repeat: 1.0))
-        this.lnf = Mat(1, D, Array<Float64>(D, repeat: 1.0))
+        this.ln1 = Mat(1, D, Array<Float32>(D, repeat: 1.0))
+        this.ln2 = Mat(1, D, Array<Float32>(D, repeat: 1.0))
+        this.lnf = Mat(1, D, Array<Float32>(D, repeat: 1.0))
     }
 
     // 参数个数
@@ -143,10 +182,6 @@ struct Grad {
     }
 }
 
-func zeroMat(m: Mat): Unit {
-    for (i in 0..m.data.size) { m.data[i] = 0.0 }
-}
-
 // AdamW 优化器状态
 struct AdamState {
     var mE: Mat; var vE: Mat
@@ -180,28 +215,96 @@ struct AdamState {
     }
 }
 
-// 前向缓存：保存反向传播需要的中间量
-struct Cache {
+// 工作区：预分配前向缓存与全部反向临时矩阵，每个并发任务独占一份，跨步复用
+class Workspace {
+    // 前向缓存（Cache 持有这些 Mat 的底层数组引用）
+    var x: Mat; var a1: Mat; var inv1: Array<Float32>
+    var q: Mat; var k: Mat; var v: Mat; var qRot: Mat; var kRot: Mat
+    var attn: Mat; var attnOut: Mat; var residual1: Mat
+    var a2: Mat; var inv2: Array<Float32>
+    var h1: Mat; var h2: Mat; var siluH1: Mat; var gluH: Mat
+    var ffnOut: Mat; var residual2: Mat
+    var af: Mat; var invf: Array<Float32>
+    var final: Mat
+    // 前向临时
+    var kt: Mat; var scores: Mat; var eT: Mat
+    // 反向临时
+    var logitsP: Mat; var dlogits: Mat; var dlogitsT: Mat; var daf: Mat
+    var dffnOut: Mat; var dgluH: Mat; var dh1: Mat; var dh2: Mat
+    var da2: Mat; var dres1b: Mat; var dres1total: Mat; var dres2: Mat
+    var dlnTmp: Mat
+    var dattnOut: Mat; var dV: Mat; var dattn: Mat; var dscores: Mat
+    var dscoresT: Mat; var dQrot: Mat; var dKrot: Mat; var dQ: Mat; var dK: Mat
+    var a1T: Mat; var da1: Mat; var dx: Mat
+    var gluHT: Mat; var a2T: Mat; var W2T: Mat; var W1T: Mat; var W3T: Mat
+    var attnT: Mat; var vT: Mat; var WqT: Mat; var WkT: Mat; var WvT: Mat
+    // 梯度累加中转（避免覆盖已有结果与 g 的直接累加）
+    var dEtmp: Mat; var dW2tmp: Mat; var dW1tmp: Mat; var dW3tmp: Mat
+    var dW3out: Mat; var dWqtmp: Mat; var dWktmp: Mat; var dWvtmp: Mat
+    var dWkout: Mat; var dWvout: Mat
+
+    init(V: Int64) {
+        this.x = Mat.zeros(T, D); this.a1 = Mat.zeros(T, D)
+        this.inv1 = Array<Float32>(T, repeat: 0.0)
+        this.q = Mat.zeros(T, D); this.k = Mat.zeros(T, D); this.v = Mat.zeros(T, D)
+        this.qRot = Mat.zeros(T, D); this.kRot = Mat.zeros(T, D)
+        this.attn = Mat.zeros(T, T); this.attnOut = Mat.zeros(T, D)
+        this.residual1 = Mat.zeros(T, D)
+        this.a2 = Mat.zeros(T, D); this.inv2 = Array<Float32>(T, repeat: 0.0)
+        this.h1 = Mat.zeros(T, HIDDEN); this.h2 = Mat.zeros(T, HIDDEN)
+        this.siluH1 = Mat.zeros(T, HIDDEN); this.gluH = Mat.zeros(T, HIDDEN)
+        this.ffnOut = Mat.zeros(T, D); this.residual2 = Mat.zeros(T, D)
+        this.af = Mat.zeros(T, D); this.invf = Array<Float32>(T, repeat: 0.0)
+        this.final = Mat.zeros(T, V)
+        this.kt = Mat.zeros(D, T); this.scores = Mat.zeros(T, T); this.eT = Mat.zeros(D, V)
+        this.logitsP = Mat.zeros(T, V); this.dlogits = Mat.zeros(T, V)
+        this.dlogitsT = Mat.zeros(V, T); this.daf = Mat.zeros(T, D)
+        this.dffnOut = Mat.zeros(T, D); this.dgluH = Mat.zeros(T, HIDDEN)
+        this.dh1 = Mat.zeros(T, HIDDEN); this.dh2 = Mat.zeros(T, HIDDEN)
+        this.da2 = Mat.zeros(T, D); this.dres1b = Mat.zeros(T, D)
+        this.dres1total = Mat.zeros(T, D); this.dres2 = Mat.zeros(T, D)
+        this.dlnTmp = Mat.zeros(1, D)
+        this.dattnOut = Mat.zeros(T, D); this.dV = Mat.zeros(T, D)
+        this.dattn = Mat.zeros(T, D); this.dscores = Mat.zeros(T, T)
+        this.dscoresT = Mat.zeros(T, T); this.dQrot = Mat.zeros(T, D)
+        this.dKrot = Mat.zeros(T, D); this.dQ = Mat.zeros(T, D); this.dK = Mat.zeros(T, D)
+        this.a1T = Mat.zeros(D, T); this.da1 = Mat.zeros(T, D); this.dx = Mat.zeros(T, D)
+        this.gluHT = Mat.zeros(HIDDEN, T); this.a2T = Mat.zeros(D, T)
+        this.W2T = Mat.zeros(D, HIDDEN); this.W1T = Mat.zeros(HIDDEN, D)
+        this.W3T = Mat.zeros(HIDDEN, D)
+        this.attnT = Mat.zeros(T, T); this.vT = Mat.zeros(D, T)
+        this.WqT = Mat.zeros(D, D); this.WkT = Mat.zeros(D, D); this.WvT = Mat.zeros(D, D)
+        this.dEtmp = Mat.zeros(V, D); this.dW2tmp = Mat.zeros(HIDDEN, D)
+        this.dW1tmp = Mat.zeros(D, HIDDEN); this.dW3tmp = Mat.zeros(D, HIDDEN)
+        this.dW3out = Mat.zeros(T, D)
+        this.dWqtmp = Mat.zeros(D, D); this.dWktmp = Mat.zeros(D, D)
+        this.dWvtmp = Mat.zeros(D, D)
+        this.dWkout = Mat.zeros(T, D); this.dWvout = Mat.zeros(T, D)
+    }
+}
+
+// 前向缓存：保存反向传播需要的中间量（底层数组来自 Workspace）
+class Cache {
     var x: Mat          // 嵌入输出 (T, D)
-    var a1: Mat; var invRms1: Array<Float64>   // 第一个 RMSNorm
+    var a1: Mat; var invRms1: Array<Float32>
     var q: Mat; var k: Mat; var v: Mat
-    var qRot: Mat; var kRot: Mat               // RoPE 旋转后的 Q/K
+    var qRot: Mat; var kRot: Mat
     var attn: Mat       // softmax 注意力权重 (T, T)
     var attnOut: Mat    // 注意力输出 (T, D)
-    var residual1: Mat  // 第一个残差后的结果
-    var a2: Mat; var invRms2: Array<Float64>   // 第二个 RMSNorm
-    var h1: Mat; var h2: Mat                   // SwiGLU 两路线性输出
-    var siluH1: Mat; var gluH: Mat             // SiLU 输出与门控乘积
+    var residual1: Mat
+    var a2: Mat; var invRms2: Array<Float32>
+    var h1: Mat; var h2: Mat
+    var siluH1: Mat; var gluH: Mat
     var ffnOut: Mat
-    var residual2: Mat  // 第二个残差后的结果
-    var af: Mat; var invRmsf: Array<Float64>   // 最终 RMSNorm
+    var residual2: Mat
+    var af: Mat; var invRmsf: Array<Float32>
     var final: Mat      // 输出 logits (T, V)
 
-    init(x: Mat, a1: Mat, inv1: Array<Float64>, q: Mat, k: Mat, v: Mat,
+    init(x: Mat, a1: Mat, inv1: Array<Float32>, q: Mat, k: Mat, v: Mat,
          qRot: Mat, kRot: Mat, attn: Mat, attnOut: Mat, residual1: Mat,
-         a2: Mat, inv2: Array<Float64>, h1: Mat, h2: Mat, siluH1: Mat,
+         a2: Mat, inv2: Array<Float32>, h1: Mat, h2: Mat, siluH1: Mat,
          gluH: Mat, ffnOut: Mat, residual2: Mat, af: Mat,
-         invf: Array<Float64>, final: Mat) {
+         invf: Array<Float32>, final: Mat) {
         this.x = x
         this.a1 = a1
         this.invRms1 = inv1
@@ -227,188 +330,221 @@ struct Cache {
     }
 }
 
-// 前向传播：输入 token id 序列 (长度 T)，返回 logits (T, V) 和缓存
-func forward(p: Params, tokens: Array<Int64>): (Mat, Cache) {
-    // 1. 词表嵌入（位置信息由 RoPE 注入）
-    let x = Mat.zeros(T, D)
+// 前向传播：写入 ws 的缓冲区，返回 logits 和缓存（零临时分配）
+func forwardInto(p: Params, tokens: Array<Int64>, ws: Workspace): (Mat, Cache) {
+    // 1. 词表嵌入
     for (t in 0..T) {
         let id = tokens[t]
-        for (d in 0..D) {
-            x.set(t, d, p.E.get(id, d))
-        }
+        for (d in 0..D) { ws.x.set(t, d, p.E.get(id, d)) }
     }
 
     // 2. 第一个 RMSNorm
-    let (a1, inv1) = rmsnormForward(x, p.ln1)
+    rmsnormForwardInto(ws.x, p.ln1, ws.a1, ws.inv1)
 
     // 3. Q K V 投影 + RoPE 旋转
-    let q = matmul(a1, p.Wq)
-    let k = matmul(a1, p.Wk)
-    let v = matmul(a1, p.Wv)
-    let qRot = ropeForward(q)
-    let kRot = ropeForward(k)
+    matmulInto(ws.a1, p.Wq, ws.q)
+    matmulInto(ws.a1, p.Wk, ws.k)
+    matmulInto(ws.a1, p.Wv, ws.v)
+    ropeForwardInto(ws.q, ws.qRot)
+    ropeForwardInto(ws.k, ws.kRot)
 
     // 4. 因果自注意力 scores = Q_rot K_rot^T / sqrt(D)
-    let kt = transpose(kRot)
-    let scores = matmul(qRot, kt)
-    let invSqrtD = 1.0 / sqrt(Float64(D))
-    scores.scaleInPlace(invSqrtD)
+    transposeInto(ws.kRot, ws.kt)
+    matmulInto(ws.qRot, ws.kt, ws.scores)
+    let invSqrtD: Float32 = 1.0 / sqrt(Float32(D))
+    ws.scores.scaleInPlace(invSqrtD)
     for (i in 0..T) {
-        for (j in (i + 1)..T) {
-            scores.set(i, j, -1e9)
-        }
+        for (j in (i + 1)..T) { ws.scores.set(i, j, Float32(-1e9)) }
     }
-    let attn = softmaxRows(scores)
-    let attnOut = matmul(attn, v)
+    softmaxRowsInto(ws.scores, ws.attn)
+    matmulInto(ws.attn, ws.v, ws.attnOut)
 
     // 5. 残差连接 1
-    let residual1 = x.copy()
-    residual1.addInPlace(attnOut)
+    ws.x.copyInto(ws.residual1)
+    ws.residual1.addInPlace(ws.attnOut)
 
     // 6. 第二个 RMSNorm
-    let (a2, inv2) = rmsnormForward(residual1, p.ln2)
+    rmsnormForwardInto(ws.residual1, p.ln2, ws.a2, ws.inv2)
 
-    // 7. SwiGLU FFN: silu(a2@W1+b1) * (a2@W3+b3) @ W2 + b2
-    let h1 = matmul(a2, p.W1)
-    let h2 = matmul(a2, p.W3)
+    // 7. SwiGLU FFN
+    matmulInto(ws.a2, p.W1, ws.h1)
+    matmulInto(ws.a2, p.W3, ws.h2)
     for (t in 0..T) {
         for (i in 0..HIDDEN) {
-            h1.set(t, i, h1.get(t, i) + p.b1.get(0, i))
-            h2.set(t, i, h2.get(t, i) + p.b3.get(0, i))
+            ws.h1.set(t, i, ws.h1.get(t, i) + p.b1.get(0, i))
+            ws.h2.set(t, i, ws.h2.get(t, i) + p.b3.get(0, i))
         }
     }
-    let siluH1 = silu(h1)
-    let gluH = elemMul(siluH1, h2)
-    let ffnOut = matmul(gluH, p.W2)
+    siluInto(ws.h1, ws.siluH1)
+    elemMulInto(ws.siluH1, ws.h2, ws.gluH)
+    matmulInto(ws.gluH, p.W2, ws.ffnOut)
     for (t in 0..T) {
-        for (d in 0..D) {
-            ffnOut.set(t, d, ffnOut.get(t, d) + p.b2.get(0, d))
-        }
+        for (d in 0..D) { ws.ffnOut.set(t, d, ws.ffnOut.get(t, d) + p.b2.get(0, d)) }
     }
 
     // 8. 残差连接 2
-    let residual2 = residual1.copy()
-    residual2.addInPlace(ffnOut)
+    ws.residual1.copyInto(ws.residual2)
+    ws.residual2.addInPlace(ws.ffnOut)
 
     // 9. 最终 RMSNorm
-    let (af, invf) = rmsnormForward(residual2, p.lnf)
+    rmsnormForwardInto(ws.residual2, p.lnf, ws.af, ws.invf)
 
-    // 10. 输出投影（权重绑定：使用 E^T）
-    let logits = matmul(af, transpose(p.E))
+    // 10. 输出投影（权重绑定：E^T）
+    transposeInto(p.E, ws.eT)
+    matmulInto(ws.af, ws.eT, ws.final)
 
-    return (logits, Cache(x, a1, inv1, q, k, v, qRot, kRot, attn, attnOut,
-                          residual1, a2, inv2, h1, h2, siluH1, gluH, ffnOut,
-                          residual2, af, invf, logits.copy()))
+    let c = Cache(ws.x, ws.a1, ws.inv1, ws.q, ws.k, ws.v, ws.qRot, ws.kRot,
+                  ws.attn, ws.attnOut, ws.residual1, ws.a2, ws.inv2, ws.h1,
+                  ws.h2, ws.siluH1, ws.gluH, ws.ffnOut, ws.residual2, ws.af,
+                  ws.invf, ws.final)
+    return (ws.final, c)
+}
+
+// 兼容包装：独立分配 Workspace（供 gradcheck 单次调用）
+func forward(p: Params, tokens: Array<Int64>): (Mat, Cache) {
+    let ws = Workspace(p.E.rows)
+    return forwardInto(p, tokens, ws)
 }
 
 // 仅计算平均交叉熵 loss（供梯度数值检验使用）
-func lossOnly(p: Params, tokens: Array<Int64>, targets: Array<Int64>): Float64 {
+func lossOnly(p: Params, tokens: Array<Int64>, targets: Array<Int64>): Float32 {
     let (logits, _) = forward(p, tokens)
     let probs = softmaxRows(logits)
-    var loss = 0.0
-    for (t in 0..T) {
-        loss -= log(probs.get(t, targets[t]) + 1e-12)
-    }
-    return loss / Float64(T)
+    var loss: Float32 = 0.0
+    for (t in 0..T) { loss -= log(probs.get(t, targets[t]) + Float32(1e-12)) }
+    return loss / Float32(T)
 }
 
-// 反向传播：给定输入 tokens、目标 ids、前向缓存，把梯度累加进 g
-// 返回平均交叉熵 loss
-func backward(p: Params, g: Grad, tokens: Array<Int64>, targets: Array<Int64>, c: Cache): Float64 {
+func lossOnlyInto(p: Params, tokens: Array<Int64>, targets: Array<Int64>,
+                  ws: Workspace): Float32 {
+    let (logits, _) = forwardInto(p, tokens, ws)
+    softmaxRowsInto(logits, ws.logitsP)
+    var loss: Float32 = 0.0
+    for (t in 0..T) { loss -= log(ws.logitsP.get(t, targets[t]) + Float32(1e-12)) }
+    return loss / Float32(T)
+}
+
+// 反向传播：写入 ws 的缓冲区，把梯度累加进 g，返回平均交叉熵 loss（零临时分配）
+func backwardInto(p: Params, g: Grad, tokens: Array<Int64>, targets: Array<Int64>,
+                  c: Cache, ws: Workspace): Float32 {
     // 1. 输出层 softmax + cross entropy
-    let logitsP = softmaxRows(c.final)
-    var loss = 0.0
-    let dlogits = Mat.zeros(c.final.rows, c.final.cols)
+    softmaxRowsInto(c.final, ws.logitsP)
+    var loss: Float32 = 0.0
+    zeroMat(ws.dlogits)
     for (t in 0..T) {
         let target = targets[t]
         for (v in 0..c.final.cols) {
-            let one = if (v == target) { 1.0 } else { 0.0 }
-            dlogits.set(t, v, (logitsP.get(t, v) - one) / Float64(T))
+            let one: Float32 = if (v == target) { 1.0 } else { 0.0 }
+            ws.dlogits.set(t, v, (ws.logitsP.get(t, v) - one) / Float32(T))
         }
-        loss -= log(logitsP.get(t, target) + 1e-12)
+        loss -= log(ws.logitsP.get(t, target) + Float32(1e-12))
     }
-    loss /= Float64(T)
+    loss /= Float32(T)
 
-    // 2. 权重绑定输出投影梯度：logits[t,v] = sum_d af[t,d] * E[v,d]
-    //    dE[v,d] += sum_t dlogits[t,v] * af[t,d] = (dlogits^T @ af)[v,d]
-    //    daf[t,d] = sum_v dlogits[t,v] * E[v,d]  = (dlogits @ E)[t,d]
-    g.dE.addInPlace(matmul(transpose(dlogits), c.af))
-    let daf = matmul(dlogits, p.E)
+    // 2. 权重绑定输出投影梯度
+    transposeInto(ws.dlogits, ws.dlogitsT)
+    matmulInto(ws.dlogitsT, c.af, ws.dEtmp)
+    g.dE.addInPlace(ws.dEtmp)
+    matmulInto(ws.dlogits, p.E, ws.daf)
 
     // 3. 最终 RMSNorm 反向
-    let (dres2, dlnf) = rmsnormBackward(daf, c.residual2, p.lnf, c.invRmsf)
-    g.dlnf.addInPlace(dlnf)
+    rmsnormBackwardInto(ws.daf, c.residual2, p.lnf, c.invRmsf, ws.dres2, ws.dlnTmp)
+    g.dlnf.addInPlace(ws.dlnTmp)
 
     // 4. SwiGLU FFN 反向
-    let dffnOut = dres2.copy()
+    ws.dres2.copyInto(ws.dffnOut)
     for (t in 0..T) {
-        for (d in 0..D) { g.db2.data[d] += dffnOut.get(t, d) }
+        for (d in 0..D) { g.db2.data[d] += ws.dffnOut.get(t, d) }
     }
-    g.dW2.addInPlace(matmul(transpose(c.gluH), dffnOut))
-    let dgluH = matmul(dffnOut, transpose(p.W2))
+    transposeInto(c.gluH, ws.gluHT)
+    matmulInto(ws.gluHT, ws.dffnOut, ws.dW2tmp)
+    g.dW2.addInPlace(ws.dW2tmp)
+    transposeInto(p.W2, ws.W2T)
+    matmulInto(ws.dffnOut, ws.W2T, ws.dgluH)
     // 分支 1：silu(h1) * h2
-    let dh1 = elemMul(siluBackward(c.h1, dgluH), c.h2)
+    siluBackwardInto(c.h1, ws.dgluH, ws.dh1)
+    elemMulInto(ws.dh1, c.h2, ws.dh1)
     // 分支 2：h2 * silu(h1)
-    let dh2 = elemMul(dgluH, c.siluH1)
+    elemMulInto(ws.dgluH, c.siluH1, ws.dh2)
     for (t in 0..T) {
         for (i in 0..HIDDEN) {
-            g.db1.data[i] += dh1.get(t, i)
-            g.db3.data[i] += dh2.get(t, i)
+            g.db1.data[i] += ws.dh1.get(t, i)
+            g.db3.data[i] += ws.dh2.get(t, i)
         }
     }
-    g.dW1.addInPlace(matmul(transpose(c.a2), dh1))
-    g.dW3.addInPlace(matmul(transpose(c.a2), dh2))
-    let da2 = matmul(dh1, transpose(p.W1))
-    da2.addInPlace(matmul(dh2, transpose(p.W3)))
-    let (dres1b, dln2) = rmsnormBackward(da2, c.residual1, p.ln2, c.invRms2)
-    g.dln2.addInPlace(dln2)
+    transposeInto(c.a2, ws.a2T)
+    matmulInto(ws.a2T, ws.dh1, ws.dW1tmp)
+    g.dW1.addInPlace(ws.dW1tmp)
+    matmulInto(ws.a2T, ws.dh2, ws.dW3tmp)
+    g.dW3.addInPlace(ws.dW3tmp)
+    transposeInto(p.W1, ws.W1T)
+    matmulInto(ws.dh1, ws.W1T, ws.da2)
+    transposeInto(p.W3, ws.W3T)
+    matmulInto(ws.dh2, ws.W3T, ws.dW3out)
+    ws.da2.addInPlace(ws.dW3out)
+    rmsnormBackwardInto(ws.da2, c.residual1, p.ln2, c.invRms2, ws.dres1b, ws.dlnTmp)
+    g.dln2.addInPlace(ws.dlnTmp)
 
     // 5. 注意力反向
-    let dres1total = dres2.copy()
-    dres1total.addInPlace(dres1b)
-    let dattnOut = dres1total.copy()
-    let dV = matmul(transpose(c.attn), dattnOut)
-    let dattn = matmul(dattnOut, transpose(c.v))
-    let dscores = softmaxRowsBackward(c.attn, dattn)
-    // 因果 mask 区域梯度置零
+    ws.dres2.copyInto(ws.dres1total)
+    ws.dres1total.addInPlace(ws.dres1b)
+    ws.dres1total.copyInto(ws.dattnOut)
+    transposeInto(c.attn, ws.attnT)
+    matmulInto(ws.attnT, ws.dattnOut, ws.dV)
+    transposeInto(c.v, ws.vT)
+    matmulInto(ws.dattnOut, ws.vT, ws.dattn)
+    softmaxRowsBackwardInto(c.attn, ws.dattn, ws.dscores)
     for (i in 0..T) {
-        for (j in (i + 1)..T) { dscores.set(i, j, 0.0) }
+        for (j in (i + 1)..T) { ws.dscores.set(i, j, 0.0) }
     }
-    let invSqrtD = 1.0 / sqrt(Float64(D))
-    let dQrot = matmul(dscores, c.kRot)
-    dQrot.scaleInPlace(invSqrtD)
-    let dKrot = matmul(transpose(dscores), c.qRot)
-    dKrot.scaleInPlace(invSqrtD)
-    let dQ = ropeBackward(dQrot)
-    let dK = ropeBackward(dKrot)
-    let a1T = transpose(c.a1)
-    g.dWq.addInPlace(matmul(a1T, dQ))
-    g.dWk.addInPlace(matmul(a1T, dK))
-    g.dWv.addInPlace(matmul(a1T, dV))
-    let da1 = matmul(dQ, transpose(p.Wq))
-    da1.addInPlace(matmul(dK, transpose(p.Wk)))
-    da1.addInPlace(matmul(dV, transpose(p.Wv)))
-    let (dx, dln1) = rmsnormBackward(da1, c.x, p.ln1, c.invRms1)
-    g.dln1.addInPlace(dln1)
-    // x 同时经残差直连进入 residual1，故需加上 dres1total
-    dx.addInPlace(dres1total)
+    let invSqrtD: Float32 = 1.0 / sqrt(Float32(D))
+    matmulInto(ws.dscores, c.kRot, ws.dQrot)
+    ws.dQrot.scaleInPlace(invSqrtD)
+    transposeInto(ws.dscores, ws.dscoresT)
+    matmulInto(ws.dscoresT, c.qRot, ws.dKrot)
+    ws.dKrot.scaleInPlace(invSqrtD)
+    ropeBackwardInto(ws.dQrot, ws.dQ)
+    ropeBackwardInto(ws.dKrot, ws.dK)
+    transposeInto(c.a1, ws.a1T)
+    matmulInto(ws.a1T, ws.dQ, ws.dWqtmp)
+    g.dWq.addInPlace(ws.dWqtmp)
+    matmulInto(ws.a1T, ws.dK, ws.dWktmp)
+    g.dWk.addInPlace(ws.dWktmp)
+    matmulInto(ws.a1T, ws.dV, ws.dWvtmp)
+    g.dWv.addInPlace(ws.dWvtmp)
+    transposeInto(p.Wq, ws.WqT)
+    matmulInto(ws.dQ, ws.WqT, ws.da1)
+    transposeInto(p.Wk, ws.WkT)
+    matmulInto(ws.dK, ws.WkT, ws.dWkout)
+    ws.da1.addInPlace(ws.dWkout)
+    transposeInto(p.Wv, ws.WvT)
+    matmulInto(ws.dV, ws.WvT, ws.dWvout)
+    ws.da1.addInPlace(ws.dWvout)
+    rmsnormBackwardInto(ws.da1, c.x, p.ln1, c.invRms1, ws.dx, ws.dlnTmp)
+    g.dln1.addInPlace(ws.dlnTmp)
+    // x 同时经残差直连进入 residual1
+    ws.dx.addInPlace(ws.dres1total)
 
-    // 6. 嵌入查表梯度（与输出投影梯度累加在同一 g.dE）
+    // 6. 嵌入查表梯度
     for (t in 0..T) {
         let id = tokens[t]
-        for (d in 0..D) {
-            g.dE.set(id, d, g.dE.get(id, d) + dx.get(t, d))
-        }
+        for (d in 0..D) { g.dE.set(id, d, g.dE.get(id, d) + ws.dx.get(t, d)) }
     }
-
     return loss
 }
 
+// 兼容包装：独立分配 Workspace（供 gradcheck 单次调用）
+func backward(p: Params, g: Grad, tokens: Array<Int64>, targets: Array<Int64>,
+              c: Cache): Float32 {
+    let ws = Workspace(p.E.rows)
+    return backwardInto(p, g, tokens, targets, c, ws)
+}
+
 // 用 AdamW 更新参数
-func adamStep(p: Params, g: Grad, s: AdamState, lr: Float64, beta1: Float64,
-              beta2: Float64, eps: Float64, wd: Float64, step: Int64): Unit {
-    let bc1 = 1.0 - pow(beta1, Float64(step))
-    let bc2 = 1.0 - pow(beta2, Float64(step))
+func adamStep(p: Params, g: Grad, s: AdamState, lr: Float32, beta1: Float32,
+              beta2: Float32, eps: Float32, wd: Float32, step: Int64): Unit {
+    let bc1: Float32 = 1.0 - Float32(pow(Float64(beta1), Float64(step)))
+    let bc2: Float32 = 1.0 - Float32(pow(Float64(beta2), Float64(step)))
     updateMat(p.E, g.dE, s.mE, s.vE, lr, beta1, beta2, eps, wd, bc1, bc2)
     updateMat(p.Wq, g.dWq, s.mWq, s.vWq, lr, beta1, beta2, eps, wd, bc1, bc2)
     updateMat(p.Wk, g.dWk, s.mWk, s.vWk, lr, beta1, beta2, eps, wd, bc1, bc2)
@@ -424,9 +560,9 @@ func adamStep(p: Params, g: Grad, s: AdamState, lr: Float64, beta1: Float64,
     updateMat(p.lnf, g.dlnf, s.mlf, s.vlf, lr, beta1, beta2, eps, 0.0, bc1, bc2)
 }
 
-func updateMat(param: Mat, grad: Mat, m: Mat, v: Mat, lr: Float64,
-               beta1: Float64, beta2: Float64, eps: Float64, wd: Float64,
-               bc1: Float64, bc2: Float64): Unit {
+func updateMat(param: Mat, grad: Mat, m: Mat, v: Mat, lr: Float32,
+               beta1: Float32, beta2: Float32, eps: Float32, wd: Float32,
+               bc1: Float32, bc2: Float32): Unit {
     for (i in 0..param.data.size) {
         var gr = grad.data[i]
         if (gr > 1.0) { gr = 1.0 }

@@ -8,7 +8,8 @@ ZiLM 端到端测试：梯度数值检验 -> 训练 -> 保存 -> 加载 -> 生�
   3. BPE 压缩率 >= 2x，训练 loss 下降，无 NaN/Inf
   4. 参数文件行数与模型参数量一致
   5. 加载参数后能生成非乱码文本（捕获 loadParams 类 bug）
-  6. 测试结束后自动恢复测试前的正式权重（保护长期训练成果）
+  6. 并发训练（--threads 8）与串行训练（--threads 1）在固定种子下权重逐位一致
+  7. 测试结束后自动恢复测试前的正式权重（保护长期训练成果）
 
 用法：
     python test_e2e.py                # 默认训练 100 步
@@ -18,6 +19,7 @@ ZiLM 端到端测试：梯度数值检验 -> 训练 -> 保存 -> 加载 -> 生�
 """
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -137,7 +139,28 @@ def main():
               "生成文本字符多样（%d 种字符，排除全同字符乱码）" % len(distinct))
         check(any(c.isalpha() for c in gen), "生成文本包含英文字母")
 
+        # ---------- 阶段 3：并发一致性 ----------
+        print("\n[3/3] 并发训练与串行训练数值一致性（seed=42, 10 步）...")
+        par_files = ["_e2e_par_t1.txt", "_e2e_par_t8.txt"]
+        hashes = []
+        for nt, pfile in zip((1, 8), par_files):
+            rcp, outp = run([EXE, "--steps", "10", "--seed", "42",
+                             "--threads", str(nt), "--param-file", pfile])
+            check(rcp == 0, "threads=%d 正常退出（exit code 0）" % nt)
+            fp = os.path.join(HERE, pfile)
+            if os.path.isfile(fp):
+                with open(fp, "rb") as f:
+                    hashes.append(hashlib.md5(f.read()).hexdigest())
+            else:
+                hashes.append("")
+        check(len(hashes) == 2 and hashes[0] != "" and hashes[0] == hashes[1],
+              "并发(8)与串行(1)权重逐位一致（MD5 %s）" % (hashes[0][:12] if hashes else "-"))
+
     finally:
+        for pfile in ["_e2e_par_t1.txt", "_e2e_par_t8.txt"]:
+            fp = os.path.join(HERE, pfile)
+            if os.path.isfile(fp):
+                os.remove(fp)
         if args.keep:
             print("\n--keep 已指定：保留本次测试训练出的权重")
         elif had_param and os.path.isfile(BACKUP):
