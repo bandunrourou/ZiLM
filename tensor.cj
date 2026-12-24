@@ -59,17 +59,40 @@ struct Mat {
     }
 }
 
-// 矩阵乘法 C = A @ B
+// 矩阵乘法 C = A @ B（行优先连续访问 + 4 路循环展开）
 func matmul(a: Mat, b: Mat): Mat {
     let c = Mat.zeros(a.rows, b.cols)
-    for (i in 0..a.rows) {
-        for (k in 0..a.cols) {
-            let av = a.get(i, k)
-            if (av == 0.0) { continue }
-            for (j in 0..b.cols) {
-                c.data[i * b.cols + j] += av * b.get(k, j)
+    let ad = a.data
+    let bd = b.data
+    let cd = c.data
+    let ac = a.cols
+    let bc = b.cols
+    let lim = bc - 4
+    var i = 0
+    while (i < a.rows) {
+        let ci = i * bc
+        let ai = i * ac
+        var k = 0
+        while (k < ac) {
+            let av = ad[ai + k]
+            if (av != 0.0) {
+                let bk = k * bc
+                var j = 0
+                while (j < lim) {
+                    cd[ci + j] += av * bd[bk + j]
+                    cd[ci + j + 1] += av * bd[bk + j + 1]
+                    cd[ci + j + 2] += av * bd[bk + j + 2]
+                    cd[ci + j + 3] += av * bd[bk + j + 3]
+                    j += 4
+                }
+                while (j < bc) {
+                    cd[ci + j] += av * bd[bk + j]
+                    j += 1
+                }
             }
+            k += 1
         }
+        i += 1
     }
     return c
 }
@@ -189,6 +212,34 @@ func reluBackward(a: Mat, dout: Mat): Mat {
     let din = Mat.zeros(a.rows, a.cols)
     for (i in 0..a.data.size) {
         if (a.data[i] > 0.0) { din.data[i] = dout.data[i] }
+    }
+    return din
+}
+
+// sigmoid（数值稳定）
+func sigmoid(v: Float64): Float64 {
+    if (v >= 0.0) {
+        return 1.0 / (1.0 + exp(-v))
+    }
+    let e = exp(v)
+    return e / (1.0 + e)
+}
+
+// SiLU / Swish 前向：x * sigmoid(x)
+func silu(a: Mat): Mat {
+    let out = a.copy()
+    for (i in 0..out.data.size) {
+        out.data[i] = out.data[i] * sigmoid(out.data[i])
+    }
+    return out
+}
+
+// SiLU 反向：sigmoid(x) * (1 + x * (1 - sigmoid(x)))
+func siluBackward(a: Mat, dout: Mat): Mat {
+    let din = Mat.zeros(a.rows, a.cols)
+    for (i in 0..a.data.size) {
+        let s = sigmoid(a.data[i])
+        din.data[i] = dout.data[i] * s * (1.0 + a.data[i] * (1.0 - s))
     }
     return din
 }

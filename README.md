@@ -1,82 +1,100 @@
-# A from-scratch decoder-only Transformer in Cangjie
+# ZiLM ¡ª¡ª ´¿²Öò¡×îĞ¡´óÓïÑÔÄ£ĞÍ
 
-A minimal decoder-only Transformer implemented from scratch in the Cangjie programming language, **with no deep learning framework of any kind** â€” tensor operations, backpropagation, and the AdamW optimizer are all hand-written.
+ÓÃ**²Öò¡±à³ÌÓïÑÔ£¨Cangjie£©**´ÓÁãÊµÏÖµÄ×îĞ¡ decoder-only Transformer£¬**²»ÒÀÀµÈÎºÎÉî¶ÈÑ§Ï°¿ò¼Ü**¡ª¡ªBPE ·Ö´Ê¡¢ÕÅÁ¿ÔËËã¡¢·´Ïò´«²¥¡¢AdamW ÓÅ»¯Æ÷È«²¿ÊÖĞ´£¬ÀûÓÃ CPU ½øĞĞÑµÁ·¡£
 
-**Zero external dependencies; compiles directly to a standalone executable.** Ideal for understanding the underlying math of LLMs.
+## »·¾³
 
-## Requirements
+- ²Öò¡±àÒëÆ÷£º`cjc` 1.0.6£¨cjnative£©£¬ÒÑ×°ÓÚ `D:\Program\Cangjie`
+- ÁãµÚÈı·½¿â£¬½öÓÃ±ê×¼¿â `std.math` / `std.random` / `std.fs` / `std.collection` / `std.convert`
 
-- Cangjie compiler: `cjc` 1.0.6 (cjnative), installed at `D:\Program\Cangjie`
-- No third-party libraries â€” only the standard library: `std.math`, `std.random`, `std.fs`, `std.collection`, `std.convert`
+## Ä£ĞÍ¼Ü¹¹£¨v2£©
 
-## Model Architecture
-
-| Component | Implementation |
+| ×é¼ş | ÊµÏÖ |
 |------|------|
-| Tokenization | Byte-level (equivalent to character-level on ASCII corpora), vocabulary size 58 |
-| Embedding | Token embedding + learned positional encoding |
-| Attention | Single-head causal self-attention (with causal mask) |
-| Normalization | RMSNorm (hand-written forward + backward) |
-| Feed-forward network | Linear â†’ ReLU â†’ Linear (4Ã— hidden dimension) |
-| Output | Linear projection to vocabulary + softmax |
-| Optimization | Hand-written backpropagation + AdamW with warmup / cosine decay |
-| Generation | Autoregressive generation with temperature sampling |
+| ·Ö´Ê | **×Ö½Ú¼¶ BPE**£¬256 »ù´¡×Ö½Ú + 256 ÌõºÏ²¢¹æÔò = **512 ´Ê±í**£¬Ñ¹ËõÂÊ **3.43x** |
+| Ç¶Èë | Token Embedding£¨Î»ÖÃĞÅÏ¢ÓÉ RoPE ×¢Èë£¬ÒÆ³ı¿ÉÑ§Ï°Î»ÖÃ±àÂë£© |
+| ×¢ÒâÁ¦ | µ¥Í·Òò¹û×Ô×¢ÒâÁ¦ + **RoPE**£¨Ğı×ªÎ»ÖÃ±àÂë£¬10000 µ×Êı£© |
+| ¹éÒ»»¯ | RMSNorm£¨ÊÖĞ´Ç°Ïò + ·´Ïò£© |
+| Ç°À¡ÍøÂç | **SwiGLU**£¨`silu(a2@W1+b1) * (a2@W3+b3) @ W2+b2`£¬Òş²ØÎ¬¶È 128£© |
+| Êä³ö | **È¨ÖØ°ó¶¨**£º`logits = af @ E^T`£¬Óë Token Embedding ¹²Ïí¾ØÕó |
+| ÓÅ»¯ | ÊÖĞ´·´Ïò´«²¥ + AdamW + warmup/ÓàÏÒË¥¼õ |
+| Éú³É | ÎÂ¶È²ÉÑù×Ô»Ø¹éÉú³É |
 
-**Scale**: a single Transformer layer, D=48, context length T=24, ~**32K parameters**.
+**¹æÄ£**£ºµ¥²ã Transformer£¬D=48£¬ÉÏÏÂÎÄ T=24 tokens£¨Ô¼ 82 ×Ö½Ú / 15 ¸öÓ¢ÎÄ´Ê£©£¬HIDDEN=128£¬V=512£¬¹² **50,368 ²ÎÊı**¡£
 
-## Project Structure
+## ÎÄ¼ş½á¹¹
 
 ```
-mini-llm-cj/
-â”œâ”€â”€ tensor.cj        # Tensor ops (matmul / transpose / softmax / RMSNorm / ReLU, etc.)
-â”œâ”€â”€ model.cj         # Model definition, forward pass, backpropagation, AdamW
-â”œâ”€â”€ data.cj          # Byte-level tokenizer + corpus loader
-â”œâ”€â”€ main.cj          # Training loop, generation, CLI arguments
-â”œâ”€â”€ data.txt         # Training corpus (TinyStories-style)
-â”œâ”€â”€ params.txt       # Trained model parameters (one float per line)
-â”œâ”€â”€ train_log.txt    # Training log
-â”œâ”€â”€ test_e2e.py      # End-to-end test (train â†’ save â†’ load â†’ generate)
-â””â”€â”€ mini_llm.exe     # Compiled binary
+ZiLM/
+©À©¤©¤ tensor.cj        # ÊÖĞ´ÕÅÁ¿¿â£¨¾ØÕó³Ë/×ªÖÃ/softmax/RMSNorm/SiLU ¼°Ìİ¶È£©
+©À©¤©¤ model.cj         # Ä£ĞÍ¶¨Òå¡¢RoPE/SwiGLU/È¨ÖØ°ó¶¨¡¢Ç°Ïò¡¢·´Ïò´«²¥¡¢AdamW
+©À©¤©¤ data.cj          # ÓïÁÏ¶ÁÈ¡Óë¾É°æ×Ö½Ú·Ö´ÊÆ÷£¨¼æÈİ²Î¿¼£©
+©À©¤©¤ bpe.cj           # ´¿²Öò¡ BPE ·Ö´ÊÆ÷£¨ÑµÁ·/±àÂë/½âÂë/´Ê±í³Ö¾Ã»¯£©
+©À©¤©¤ main.cj          # ÑµÁ·Ñ­»·¡¢Éú³É¡¢ÃüÁîĞĞ²ÎÊı
+©À©¤©¤ gradcheck.cj     # ´¿²Öò¡ÓĞÏŞ²î·ÖÌİ¶ÈÊıÖµ¼ìÑé
+©À©¤©¤ data.txt         # ÑµÁ·ÓïÁÏ£¨TinyStories ·ç¸ñ£¬216KB£©
+©À©¤©¤ bpe_merges.txt   # ÑµÁ·ºÃµÄ 256 Ìõ BPE ºÏ²¢¹æÔò
+©À©¤©¤ params.txt       # ÑµÁ·ºÃµÄÄ£ĞÍ²ÎÊı£¨Ã¿ĞĞÒ»¸ö Float64£©
+©À©¤©¤ params_v1_bytelevel.txt  # ¾É°æ×Ö½Ú¼¶Ä£ĞÍÈ¨ÖØ±¸·İ£¨v1£¬32448 ²ÎÊı£©
+©À©¤©¤ train_log.txt    # v1 ÑµÁ·ÈÕÖ¾
+©À©¤©¤ test_e2e.py      # ¶Ëµ½¶Ë²âÊÔ£¨±àÒë¡úÌİ¶È¼ìÑé¡úÑµÁ·¡ú±£´æ¡ú¼ÓÔØ¡úÉú³É£©
+©À©¤©¤ docs/            # ÑµÁ·Á÷³ÌÍ¼£¨ÕûÌåÁ÷³Ì + µ¥²½µü´ú£©
+©¦   ©À©¤©¤ training-flow.svg
+©¦   ©¸©¤©¤ step-flow.svg
+©¸©¤©¤ zi_lm.exe        # ±àÒë²úÎï
 ```
 
-## Build and Run
+## ±àÒëÓëÔËĞĞ
 
 ```bash
-cd mini-llm-cj
+cd ZiLM
 
-# Build (no warnings, no errors)
-cjc tensor.cj model.cj data.cj main.cj -o mini_llm.exe
+# Ö÷³ÌĞò£¨Âã±àÒë£¬Áã¾¯¸æÁã´íÎó£©
+cjc tensor.cj model.cj data.cj bpe.cj main.cj -o zi_lm.exe
 
-# Train (1500 steps by default)
-mini_llm.exe
+# Ìİ¶ÈÊıÖµ¼ìÑé³ÌĞò
+cjc tensor.cj model.cj data.cj gradcheck.cj -o gradcheck.exe
+./gradcheck.exe                 # Ó¦Êä³ö [PASS]
 
-# Specify the number of steps
-mini_llm.exe --steps 3000
+# ÑµÁ·£¨Ä¬ÈÏ 1200 ²½£©
+./zi_lm.exe
+./zi_lm.exe --steps 2000 --lr 0.005
 
-# Adjust the learning rate
-mini_llm.exe --steps 1000 --lr 0.002
+# ¼ÓÔØÒÑÑµÁ·²ÎÊı²¢Éú³É
+./zi_lm.exe --generate
 
-# Load trained parameters and generate
-mini_llm.exe --generate
+# Ç¿ÖÆ´ÓÓïÁÏÖØĞÂÑµÁ· BPE ´Ê±í
+./zi_lm.exe --train-bpe --steps 100
+
+# ¶Ëµ½¶Ë²âÊÔ£¨Python ½ö×÷²âÊÔ±àÅÅ£¬Ä£ĞÍÈÔÊÇ´¿²Öò¡£©
+python test_e2e.py
+python test_e2e.py --steps 200
 ```
 
-## Training Results
+## ¹Ø¼üÊµÏÖËµÃ÷
 
-Loss decreases steadily during training (measured):
+- **BPE ·Ö´Ê**£º`IntMap` ¿ª·ÅÑ°Ö·¹şÏ£±íÍ³¼ÆÏàÁÚ×Ö½Ú¶ÔÆµ´Î£¬Ã¿´ÎºÏ²¢×î¸ßÆµ¶Ô²¢ÖØĞ´ĞòÁĞ£¬Ö±µ½´Ê±í 512£»±àÂëÊ±°´¹æÔòÑ§Ï°Ë³Ğò£¨rank£©´Ó×óµ½ÓÒÓ¦ÓÃºÏ²¢¡£½âÂëµİ¹éÕ¹¿ª token ÖÁ×Ö½ÚĞòÁĞ£¬¹ıÂË·Ç ASCII ×Ö½ÚÒÔ±£Ö¤Éú³É½×¶Î²»Å× UTF-8 Òì³£¡£
+- **RoPE**£º¶ÔÃ¿¸öÎ»ÖÃ `t`¡¢Î¬¶È¶Ô `(2i, 2i+1)` Ê©¼Ó½Ç¶È `t * 10000^(-2i/D)` µÄ¶şÎ¬Ğı×ª£»·´Ïò´«²¥ÀûÓÃĞı×ª¾ØÕóÕı½»ĞÔ£¬Ö±½ÓÒÔ `-angle` ÄæĞı×ª»¹Ô­Ìİ¶È¡£
+- **SwiGLU ·´Ïò**£º`silu'(x) = sigmoid(x) * (1 + x * (1 - sigmoid(x)))`£¬Á½Â·Ìİ¶È·Ö±ğ¾­ `W1` Óë `W3` »Ø´«ºóÏà¼Ó¡£
+- **È¨ÖØ°ó¶¨**£º`E` Í¬Ê±³Ğµ£Ç¶Èë²é±íÓëÊä³öÍ¶Ó°£¬Ìİ¶ÈÔÚ `g.dE` ÀÛ¼ÓÁ½Â·¹±Ï×£º`dlogits^T @ af`£¨Êä³öÍ¶Ó°£©Óë `dx`£¨²é±í£¬º¬²Ğ²îÖ±Á¬Â·¾¶£©¡£
+- **Ìİ¶ÈÊıÖµ¼ìÑé**£º`gradcheck.cj` ÓÃÖĞĞÄ²î·Ö `(L(¦È+¦Å) - L(¦È-¦Å)) / 2¦Å` ¶Ô 13 ×é²ÎÊı¸÷³éÑù 10 ¸öÔªËØ±È¶Ô£¬×î´óÏà¶ÔÎó²îÔ¼ `1e-6`£¬ãĞÖµ `1e-4`¡£ËüÔø¶¨Î»²¢ĞŞ¸´Á½´¦ÕæÊµ bug£ºÈ¨ÖØ°ó¶¨Ìİ¶ÈµÄ×ªÖÃ´íÎó¡¢ÒÔ¼°²Ğ²îÖ±Á¬Â·¾¶Ìİ¶ÈÂ©¼Ó£¨¾É°æ v1 Òà´æÔÚ¸ÃÒş»¼£©¡£
 
-| Steps | Loss |
-|------|------|
-| 1 | 4.10 |
-| 100 | 2.99 |
-| 200 | 2.17 |
-| 300 | 1.86 |
-| 1200 | see train_log.txt |
+## Êµ²â½á¹û£¨v2 ÕıÊ½ÑµÁ·£©
 
-As training progresses, the model gradually picks up English spelling, common words, and TinyStories-style sentence patterns, and can generate mostly grammatical children's story snippets.
+- ÑµÁ·£º1200 ²½£¬batch=8£¬base lr=5e-3£¬CPU ºÄÊ±Ô¼ 38 ·ÖÖÓ£»loss **6.273 ¡ú 0.684**
+- Éú³ÉÑùÀı£¨¼ÓÔØ `params.txt`£©£º
 
-## Key Implementation Notes
+> While walking in the park, Sam saw a soft teddy bear in the forest. One day, Mia found a soft teddy bear in the park. Ben was so excited! His mom smiled and said, "You can take it home, Jack!" The sun went down and the stars came out.
 
-- **Backpropagation**: Hand-written gradients for softmax, RMSNorm, ReLU, and matrix multiplication, propagated layer by layer and accumulated into each parameter's gradient.
-- **RMSNorm gradient**: Two paths â€” the gradient with respect to `weight`, plus the normalized input gradient with the mean-term correction.
-- **Causal mask**: The upper triangle of the attention scores is set to `-1e9`, becoming approximately 0 after softmax, which enforces the autoregressive property.
-- **Parameter persistence**: A plain text file with one `Float64` per line, saved and loaded in a fixed order.
+- ¶Ëµ½¶Ë²âÊÔ£º`python test_e2e.py --steps 100` ¡ú **18/18 Í¨¹ı**£¨Âã±àÒëÁã¾¯¸æ¡¢13 ×éÌİ¶È¼ìÑé¡¢BPE Ñ¹Ëõ 3.43x¡¢loss ÏÂ½µ¡¢²ÎÊı±£´æ/¼ÓÔØ/Éú³É¾ùÕı³££¬×Ô¶¯»Ö¸´ÕıÊ½È¨ÖØ£©
+
+## Óë v1 µÄ¶Ô±È
+
+| ÏîÄ¿ | v1£¨×Ö½Ú¼¶£© | v2£¨ZiLM£© |
+|------|------------|-----------|
+| ·Ö´Ê | ×Ö½Ú¼¶£¬´Ê±í 58 | BPE£¬´Ê±í 512£¬Ñ¹Ëõ 3.43x |
+| Î»ÖÃ±àÂë | ¿ÉÑ§Ï° P ¾ØÕó | RoPE |
+| FFN | ReLU£¨2 ¾ØÕó£© | SwiGLU£¨3 ¾ØÕó£© |
+| Êä³öÍ¶Ó° | ¶ÀÁ¢ Wout | Óë E È¨ÖØ°ó¶¨ |
+| ²ÎÊıÁ¿ | 32,448 | 50,368 |
+| Ìİ¶ÈĞ£Ñé | ÎŞ | 13 ×é²ÎÊıÓĞÏŞ²î·Ö¼ìÑéÍ¨¹ı |
