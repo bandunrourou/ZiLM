@@ -92,7 +92,7 @@ python bench_threads.py --threads 1,2,4,8 --batch-size 16 --steps 30 --check
 - **Float32 + Workspace 复用**：`Workspace` 为 `class`（引用语义），预分配全部前向缓存与反向临时矩阵，每个并发任务独占一份并跨步复用；所有算子提供 `Into` 原地输出版本，训练期零临时 `Mat` 分配。RoPE 正余弦表预计算一次，避免每样本约 1152 次 `pow/cos/sin`。
 - **并发训练（路线 A）**：用 `spawn` 实现无锁数据并行——主线程预采样 batch、分波派发、`Params` 只读共享、各任务独立 `Grad`/`Workspace`、按样本顺序累加梯度，因此固定种子下与串行版权重逐位一致。`--threads` 上限 16；8 线程加速约 1.64x，16 线程不再 OOM。详见 `docs/thread-bench.md`。
 
-## 实测结果（v3 正式训练）
+## 实测结果（v2 正式训练）
 
 - 训练：1200 步，batch=8，threads=8，base lr=5e-3，CPU 耗时约 **21 分钟**（v2 串行 38 分钟）；loss **6.247 → 0.669**
 - 生成样例（加载 `params.txt`）：
